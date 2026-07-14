@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>method-lab · إرسال ملاحظة</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./config.js"></script>
+</head>
+<body>
+<main>
+  <h1>إرسال ملاحظة</h1>
+  <p class="sub">لا يحتاج تسجيل دخول. تصل الملاحظة إلى المشرف وحده.</p>
+
+  <label for="title">العنوان (حتى 120 حرفاً)</label>
+  <input id="title" type="text" maxlength="120" required>
+
+  <label for="body">النص (حتى 2000 حرف)</label>
+  <textarea id="body" maxlength="2000" required></textarea>
+
+  <button id="submit" type="button">إرسال</button>
+  <div id="msg" class="msg" role="status" aria-live="polite"></div>
+
+  <p class="sub" style="margin-top:28px"><a href="./index.html">تسجيل الدخول</a></p>
+</main>
+
+<script type="module">
+  import { say } from "./lib.js";
+
+  const titleEl = document.getElementById("title");
+  const bodyEl = document.getElementById("body");
+  const btn = document.getElementById("submit");
+  const msg = document.getElementById("msg");
+
+  btn.addEventListener("click", async () => {
+    const title = titleEl.value.trim();
+    const body = bodyEl.value.trim();
+
+    // فحص العميل تجربة فحسب. الفحص الملزم في الدالة الخادمية وفي قيود CHECK.
+    if (!title || !body) {
+      say(msg, "العنوان والنص مطلوبان.", "err");
+      return;
+    }
+
+    btn.disabled = true;
+    say(msg, "جارٍ الإرسال…");
+
+    let res, payload;
+    try {
+      res = await fetch(window.APP_CONFIG.SUBMIT_FN_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, body }),
+      });
+      payload = await res.json();
+    } catch (e) {
+      console.error("submit-note", e);
+      say(msg, "تعذّر الاتصال. حاول لاحقاً.", "err");
+      btn.disabled = false;
+      return;
+    }
+
+    if (!res.ok) {
+      say(msg, typeof payload?.error === "string" ? payload.error : "تعذّر الإرسال.", "err");
+      btn.disabled = false;
+      return;
+    }
+
+    titleEl.value = "";
+    bodyEl.value = "";
+    say(msg, "أُرسلت الملاحظة.", "ok");
+    btn.disabled = false;
+  });
+</script>
+</body>
+</html>

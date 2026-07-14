@@ -1,0 +1,6 @@
+[build]
+  publish = "public"
+  command = ""
+
+# لا نسخ معاينة مفتوحة للعموم (GUARDRAILS §8).
+# Deploy Previews تُعطَّل من لوحة Netlify: Site settings ⇐ Build & deploy ⇐ Deploy Previews.

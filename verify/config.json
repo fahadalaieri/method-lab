@@ -1,0 +1,19 @@
+{
+  "project": "method-lab",
+  "repo_root": "..",
+
+  "frontend_files": ["*.html", "*.js"],
+  "server_files": ["*.ts"],
+
+  "site_url": "https://REPLACE-ME.netlify.app",
+
+  "sensitive_tables": ["profiles", "notes", "visitor_notes", "audit_log"],
+
+  "allowed_true_policies": [],
+
+  "known_secret_prefixes": ["sb_publishable_"],
+
+  "allowed_anon_grants": [],
+
+  "service_role_guarded_tables": ["audit_log", "visitor_notes"]
+}

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>method-lab · الملاحظات</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./config.js"></script>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <div>
+      <h1>الملاحظات</h1>
+      <p class="sub" id="who"></p>
+    </div>
+    <button id="logout" class="ghost" type="button">خروج</button>
+  </div>
+
+  <h2 id="formTitle">ملاحظة جديدة</h2>
+  <label for="title">العنوان</label>
+  <input id="title" type="text" maxlength="200">
+  <label for="body">النص</label>
+  <textarea id="body" maxlength="10000"></textarea>
+  <div class="row">
+    <button id="save" type="button">حفظ</button>
+    <button id="cancel" class="ghost" type="button" hidden>إلغاء التعديل</button>
+  </div>
+  <div id="formMsg" class="msg" role="status" aria-live="polite"></div>
+
+  <h2>ملاحظاتي</h2>
+  <div id="mine"></div>
+
+  <section id="adminBlock" hidden>
+    <h2>كل الملاحظات (مشرف)</h2>
+    <div id="allNotes"></div>
+
+    <h2>ملاحظات الزوّار (مشرف)</h2>
+    <div id="visitorNotes"></div>
+  </section>
+</main>
+
+<script type="module">
+  import { sb, el, clear, say, fmtDate, requireSession } from "./lib.js";
+
+  const session = await requireSession();
+  if (!session) throw new Error("no session");
+
+  const who = document.getElementById("who");
+  const titleEl = document.getElementById("title");
+  const bodyEl = document.getElementById("body");
+  const saveBtn = document.getElementById("save");
+  const cancelBtn = document.getElementById("cancel");
+  const formTitle = document.getElementById("formTitle");
+  const formMsg = document.getElementById("formMsg");
+  const mine = document.getElementById("mine");
+  const adminBlock = document.getElementById("adminBlock");
+  const allNotes = document.getElementById("allNotes");
+  const visitorNotes = document.getElementById("visitorNotes");
+
+  who.textContent = session.user.email ?? "";
+  let editingId = null;
+  let isAdmin = false;
+
+  document.getElementById("logout").addEventListener("click", async () => {
+    const { error } = await sb.auth.signOut();
+    if (error) console.error("signOut", error);
+    location.replace("./index.html");
+  });
+
+  // ── الدور. إخفاء القسم ليس حماية — RLS ترفض القراءة أصلاً لغير المشرف. ──
+  {
+    const { data, error } = await sb.rpc("is_admin");
+    if (error) console.error("is_admin", error);
+    isAdmin = data === true;
+    adminBlock.hidden = !isAdmin;
+  }
+
+  // ── ملاحظاتي ──
+  async function loadMine() {
+    clear(mine);
+    const { data, error } = await sb
+      .from("notes")
+      .select("id,title,body,created_at,updated_at,owner_id")
+      .eq("owner_id", session.user.id)
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      console.error("loadMine", error);
+      mine.appendChild(el("p", "تعذّر تحميل الملاحظات.", "msg err"));
+      return;
+    }
+    if (!data.length) {
+      mine.appendChild(el("p", "لا توجد ملاحظات بعد.", "empty"));
+      return;
+    }
+    for (const n of data) {
+      const card = el("div", null, "card");
+      card.appendChild(el("h3", n.title));
+      card.appendChild(el("p", n.body));
+      card.appendChild(el("div", fmtDate(n.created_at), "meta"));
+      const edit = el("button", "تعديل", "ghost");
+      edit.addEventListener("click", () => startEdit(n));
+      card.appendChild(edit);
+      mine.appendChild(card);
+    }
+  }
+
+  function startEdit(n) {
+    editingId = n.id;
+    titleEl.value = n.title;
+    bodyEl.value = n.body;
+    formTitle.textContent = "تعديل ملاحظة";
+    cancelBtn.hidden = false;
+    say(formMsg, "");
+    titleEl.focus();
+  }
+
+  function resetForm() {
+    editingId = null;
+    titleEl.value = "";
+    bodyEl.value = "";
+    formTitle.textContent = "ملاحظة جديدة";
+    cancelBtn.hidden = true;
+  }
+
+  cancelBtn.addEventListener("click", () => { resetForm(); say(formMsg, ""); });
+
+  saveBtn.addEventListener("click", async () => {
+    const title = titleEl.value.trim();
+    const body = bodyEl.value.trim();
+    if (!title || !body) {
+      say(formMsg, "العنوان والنص مطلوبان.", "err");
+      return;
+    }
+
+    saveBtn.disabled = true;
+    say(formMsg, "جارٍ الحفظ…");
+
+    let error;
+    if (editingId) {
+      // deleted_at و owner_id غير ممنوحين للتحديث — لا يمكن إرسالهما أصلاً.
+      ({ error } = await sb.from("notes").update({ title, body }).eq("id", editingId));
+    } else {
+      ({ error } = await sb.from("notes").insert({ owner_id: session.user.id, title, body }));
+    }
+
+    saveBtn.disabled = false;
+
+    if (error) {
+      console.error("save", error);
+      say(formMsg, "تعذّر الحفظ.", "err");
+      return;
+    }
+
+    resetForm();
+    say(formMsg, "حُفظت.", "ok");
+    await loadMine();
+    if (isAdmin) await loadAll();
+  });
+
+  // ── المشرف ──
+  function renderAdminList(container, rows, target, emptyText) {
+    clear(container);
+    if (!rows.length) {
+      container.appendChild(el("p", emptyText, "empty"));
+      return;
+    }
+    for (const n of rows) {
+      const card = el("div", null, "card");
+      card.appendChild(el("h3", n.title));
+      card.appendChild(el("p", n.body));
+      card.appendChild(el("div", fmtDate(n.created_at) + (n.deleted_at ? " · محذوفة" : ""), "meta"));
+
+      if (!n.deleted_at) {
+        const row = el("div", null, "row");
+        const reason = el("input");
+        reason.type = "text";
+        reason.placeholder = "سبب الحذف (إلزامي)";
+        reason.maxLength = 500;
+        const del = el("button", "حذف", "danger");
+        const out = el("div", "", "msg");
+
+        del.addEventListener("click", async () => {
+          const r = reason.value.trim();
+          if (r.length < 3) {
+            say(out, "السبب إلزامي (3 أحرف على الأقل).", "err");
+            return;
+          }
+          del.disabled = true;
+          const { error } = await sb.rpc("delete_note", {
+            p_target: target,
+            p_note_id: n.id,
+            p_reason: r,
+          });
+          del.disabled = false;
+          if (error) {
+            console.error("delete_note", error);
+            say(out, "تعذّر الحذف.", "err");
+            return;
+          }
+          await loadAll();
+          await loadMine();
+        });
+
+        row.appendChild(reason);
+        row.appendChild(del);
+        card.appendChild(row);
+        card.appendChild(out);
+      }
+      container.appendChild(card);
+    }
+  }
+
+  async function loadAll() {
+    if (!isAdmin) return;
+
+    const notesQ = await sb
+      .from("notes")
+      .select("id,title,body,created_at,deleted_at")
+      .order("created_at", { ascending: false });
+
+    if (notesQ.error) {
+      console.error("loadAll/notes", notesQ.error);
+      clear(allNotes);
+      allNotes.appendChild(el("p", "تعذّر تحميل الملاحظات.", "msg err"));
+    } else {
+      renderAdminList(allNotes, notesQ.data, "notes", "لا توجد ملاحظات.");
+    }
+
+    const visitorQ = await sb
+      .from("visitor_notes")
+      .select("id,title,body,created_at,deleted_at")
+      .order("created_at", { ascending: false });
+
+    if (visitorQ.error) {
+      console.error("loadAll/visitor", visitorQ.error);
+      clear(visitorNotes);
+      visitorNotes.appendChild(el("p", "تعذّر تحميل ملاحظات الزوّار.", "msg err"));
+    } else {
+      renderAdminList(visitorNotes, visitorQ.data, "visitor_notes", "لا توجد ملاحظات زوّار.");
+    }
+  }
+
+  await loadMine();
+  await loadAll();
+</script>
+</body>
+</html>
