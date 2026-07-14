@@ -28,6 +28,8 @@ interface Config {
   known_secret_prefixes: string[];       // publishable keys that are legitimately public
   allowed_anon_grants: string[];         // "table:PRIVILEGE" — each needs a written justification
   service_role_guarded_tables: string[]; // must hold even against the service key ⇒ trigger, not policy
+  public_functions: string[];            // server functions that are public BY DESIGN — declared, never assumed
+  db_ca_cert_path?: string;              // path to the database CA certificate (relative to verify/)
 }
 
 const CFG: Config = JSON.parse(
@@ -155,11 +157,25 @@ const hit = (f: SrcFile, i: number) => `${f.path}:${i + 1}`;
 {
   const findings: string[] = [];
   for (const f of server) {
-    if (!/auth\.getUser|verifyJwt|getUser\(/.test(f.text)) {
-      findings.push(`${f.path} — no caller identity check found`);
+    const declaredPublic = CFG.public_functions.some((n) => f.path.includes(n));
+    const hasAuth = /auth\.getUser|verifyJwt|getUser\(/.test(f.text);
+
+    if (declaredPublic) {
+      // A public entry point is legitimate — but it must earn it. §5: treat the visitor as hostile.
+      const rateLimited = /rate|limit|throttle/i.test(f.text);
+      const validated = /length|typeof|test\(|trim\(|\.parse\(/.test(f.text);
+      if (!rateLimited || !validated) {
+        findings.push(`${f.path} — declared public, but missing ${!rateLimited ? "rate limiting" : ""}${!rateLimited && !validated ? " and " : ""}${!validated ? "input validation" : ""}`);
+      }
+    } else if (!hasAuth) {
+      findings.push(`${f.path} — no caller identity check, and not declared public in config`);
     }
   }
-  add({ id: "11", title: "Server function without caller verification", level: "CRITICAL", pass: findings.length === 0, findings });
+  add({
+    id: "11", title: "Server function: unverified caller, or public entry point without defences",
+    level: "CRITICAL", pass: findings.length === 0, findings,
+    note: "A public entry point is legitimate only when DECLARED. An undeclared one is a vulnerability by definition. A declared one must carry rate limiting and input validation.",
+  });
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -191,6 +207,17 @@ const hit = (f: SrcFile, i: number) => `${f.path}:${i + 1}`;
 // Database checks
 // ─────────────────────────────────────────────────────────────
 
+function parseUrl(u: string) {
+  const url = new URL(u);
+  return {
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    hostname: url.hostname,
+    port: Number(url.port || 5432),
+    database: url.pathname.replace(/^\//, ""),
+  };
+}
+
 const dbUrl = Deno.env.get("DATABASE_URL");
 let dbReached = false;
 
@@ -198,7 +225,23 @@ if (!dbUrl) {
   add({ id: "DB", title: "Database checks", level: "CRITICAL", pass: false,
         findings: ["DATABASE_URL not set — checks 04–09 did not run. NOT VERIFIED is not the same as PASS."] });
 } else {
-  const db = new Client(dbUrl);
+  // TLS is not optional. deno-postgres silently downgrades to plaintext when it cannot verify
+  // the peer certificate — a machine that audits security must never speak to a database in the clear.
+  let caCerts: string[] = [];
+  if (CFG.db_ca_cert_path) {
+    try {
+      caCerts = [await Deno.readTextFile(new URL(CFG.db_ca_cert_path, import.meta.url))];
+    } catch {
+      add({ id: "TLS", title: "Database CA certificate", level: "CRITICAL", pass: false,
+            findings: [`db_ca_cert_path set but unreadable: ${CFG.db_ca_cert_path}`] });
+    }
+  }
+
+  const db = new Client({
+    ...parseUrl(dbUrl),
+    tls: { enabled: true, enforce: true, caCertificates: caCerts },
+  });
+
   try {
     await db.connect();
     dbReached = true;
@@ -320,8 +363,13 @@ if (!dbUrl) {
           note: "service_role bypasses RLS entirely. It does not bypass triggers. Whatever must hold against the service key is a trigger, not a policy — including against you." });
 
   } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    const tlsIssue = /certificate|tls|ssl|UnknownIssuer/i.test(msg);
     add({ id: "DB", title: "Database connection", level: "CRITICAL", pass: false,
-          findings: [`${e instanceof Error ? e.message : String(e)}`] });
+          findings: [msg, ...(tlsIssue
+            ? ["TLS could not be verified. Download the CA certificate (Supabase: Settings ⇒ Database ⇒ SSL Configuration), place it in verify/, and set db_ca_cert_path in config.json.",
+               "Checks 04-09 and 14-16 DID NOT RUN. Plaintext is not an acceptable fallback for a security audit."]
+            : [])] });
   } finally {
     if (dbReached) await db.end();
   }
@@ -330,20 +378,28 @@ if (!dbUrl) {
 // ─────────────────────────────────────────────────────────────
 // 10 — Security headers
 // ─────────────────────────────────────────────────────────────
-if (CFG.site_url) {
-  const required = [
-    "strict-transport-security",
-    "x-frame-options",
-    "x-content-type-options",
-    "referrer-policy",
-  ];
-  try {
-    const res = await fetch(CFG.site_url, { method: "HEAD" });
-    const missing = required.filter((h) => !res.headers.has(h));
-    add({ id: "10", title: "Security headers", level: "HIGH", pass: missing.length === 0, findings: missing });
-  } catch (e) {
-    add({ id: "10", title: "Security headers", level: "HIGH", pass: false,
-          findings: [`could not reach ${CFG.site_url}: ${e instanceof Error ? e.message : String(e)}`] });
+{
+  const placeholder = !CFG.site_url ||
+    /REPLACE|YOUR-|EXAMPLE|TODO|xxx/i.test(CFG.site_url);
+
+  if (placeholder) {
+    // NEVER fetch a placeholder. The previous version did — and reported a STRANGER'S headers
+    // as this project's state. Confident wrong data is worse than a silent failure.
+    add({
+      id: "10", title: "Security headers", level: "CRITICAL", pass: false,
+      findings: [`site_url is a placeholder (${CFG.site_url ?? "unset"}) — check 10 DID NOT RUN`],
+      note: "Not verified is not the same as passed. The machine will not measure a system it was not pointed at.",
+    });
+  } else {
+    const required = ["strict-transport-security", "x-frame-options", "x-content-type-options", "referrer-policy"];
+    try {
+      const res = await fetch(CFG.site_url, { method: "HEAD" });
+      const missing = required.filter((h) => !res.headers.has(h));
+      add({ id: "10", title: "Security headers", level: "HIGH", pass: missing.length === 0, findings: missing });
+    } catch (e) {
+      add({ id: "10", title: "Security headers", level: "HIGH", pass: false,
+            findings: [`could not reach ${CFG.site_url}: ${e instanceof Error ? e.message : String(e)}`] });
+    }
   }
 }
 
@@ -355,12 +411,53 @@ const inventory = [...frontend, ...server]
   .sort((a, b) => b.lines - a.lines);
 
 // ─────────────────────────────────────────────────────────────
+// 13 — Hand-written numbers in HANDOVER.md vs the source
+// ─────────────────────────────────────────────────────────────
+// This is the check that caught 1183-vs-1186 and 69-vs-90 in eox-diagnostic.
+// Structural facts survive. Counts drift. A count is precisely what a machine produces free.
+{
+  const byName = new Map<string, number>();
+  for (const f of [...frontend, ...server]) {
+    byName.set(f.path.split("/").pop()!, f.lines.length);
+  }
+
+  try {
+    const h = await Deno.readTextFile(new URL(CFG.repo_root + "/HANDOVER.md", import.meta.url));
+    const findings: string[] = [];
+
+    // any filename followed (within ~50 chars) by a 2-5 digit number
+    for (const m of h.matchAll(/([\w.-]+\.(?:ts|js|html|py|sql|css))[^\n\d]{0,50}?(\d{2,5})/g)) {
+      const [, name, claimed] = m;
+      const actual = byName.get(name);
+      if (actual !== undefined && Number(claimed) !== actual) {
+        findings.push(`HANDOVER says ${name} = ${claimed} · source says ${actual}`);
+      }
+    }
+    add({
+      id: "13", title: "Hand-written numbers in HANDOVER.md contradict the source",
+      level: "HIGH", pass: findings.length === 0, findings,
+      note: "Any number a machine can produce may not be written by hand. This check exists because three of six documented errors came from trusting a summary instead of verifying.",
+    });
+  } catch {
+    add({
+      id: "13", title: "HANDOVER.md present and its numbers verified",
+      level: "HIGH", pass: false,
+      findings: ["No HANDOVER.md at repo root — the system's decisions and debt are undocumented"],
+    });
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
 // Emit STATE.md
 // ─────────────────────────────────────────────────────────────
+
+const SPEC_COUNT = 16;  // GUARDRAILS §10. If fewer ran, the machine says so — loudly.
 
 const stamp = new Date().toISOString().replace("T", " ").slice(0, 16) + " UTC";
 const failed = results.filter((r) => !r.pass);
 const criticalFailed = failed.filter((r) => r.level === "CRITICAL");
+const numbered = results.filter((r) => /^\d+$/.test(r.id));
+const missing = SPEC_COUNT - numbered.length;
 
 const icon = (c: Check) => (c.pass ? "PASS" : c.level === "CRITICAL" ? "FAIL" : "WARN");
 
@@ -377,6 +474,11 @@ let md = `# STATE.md — ${CFG.project}
 md += criticalFailed.length === 0
   ? `**All critical checks pass.** ${failed.length} warning(s).\n`
   : `**${criticalFailed.length} critical check(s) failed.**\n`;
+
+if (missing > 0) {
+  md += `\n> ⚠️ **${numbered.length} of ${SPEC_COUNT} specified checks ran. ${missing} did not.**\n`;
+  md += `> A check that did not run is not a check that passed. This gap is the finding.\n`;
+}
 
 if (!dbReached && dbUrl) md += `\n> Database was unreachable. Checks 04–09 did not run. **Not verified is not the same as passed.**\n`;
 
