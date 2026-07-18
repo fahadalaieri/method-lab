@@ -30,12 +30,67 @@ interface Config {
   service_role_guarded_tables: string[]; // must hold even against the service key ⇒ trigger, not policy
   public_functions: string[];            // server functions that are public BY DESIGN — declared, never assumed
   db_ca_cert_path?: string;              // path to the database CA certificate (relative to verify/)
+  suppressions: Suppression[];           // reviewed false positives — keyed on CONTENT, never on line number
 }
 
-const CFG: Config = JSON.parse(
-  await Deno.readTextFile(new URL("./config.json", import.meta.url)),
-);
+/**
+ * A suppression silences one finding that was reviewed and judged safe.
+ *
+ * `match` is a substring of the offending LINE, not a line number. Line numbers shift;
+ * a shifted suppression silences a different, unreviewed line — the worst possible failure
+ * mode for an audit tool. Content-keyed suppressions expire naturally: the moment the code
+ * changes, the match stops matching and the check fires again.
+ *
+ * `reason` is mandatory and is printed in STATE.md. An unexplained suppression is a lie
+ * with a config file around it.
+ */
+interface Suppression {
+  check: string;    // check id, e.g. "01"
+  file: string;     // path substring, e.g. "shared.js"
+  match: string;    // substring of the offending line
+  reason: string;   // why this is safe — printed verbatim, never omitted
+}
+
+// ─────────────────────────────────────────────────────────────
+// Zero-config by default. config.json is OPTIONAL — overrides only.
+//
+// Every inferred default FAILS CLOSED: when the machine cannot know something,
+// it reports "did not run" rather than assuming a pass. Silence is never a pass.
+// ─────────────────────────────────────────────────────────────
+
+const DEFAULTS: Config = {
+  project: "",                          // inferred from the repo folder name
+  repo_root: "..",
+  frontend_files: ["*.html", "*.js"],
+  server_files: ["*.ts"],
+  site_url: "",                         // absent ⇒ check 10 reports DID NOT RUN
+  sensitive_tables: [],                 // empty ⇒ every public table is treated as sensitive
+  allowed_true_policies: [],            // empty ⇒ no exception. Every exception needs writing down.
+  known_secret_prefixes: ["sb_publishable_"],
+  allowed_anon_grants: [],
+  service_role_guarded_tables: [],      // empty ⇒ audit_log is required to be guarded
+  public_functions: [],                 // empty ⇒ every server function must verify its caller
+  db_ca_cert_path: "",                  // auto-discovered below
+  suppressions: [],                     // empty ⇒ nothing silenced
+};
+
+let overrides: Partial<Config> = {};
+try {
+  overrides = JSON.parse(await Deno.readTextFile(new URL("./config.json", import.meta.url)));
+} catch { /* no config.json — defaults apply. This is a supported mode, not an error. */ }
+
+const CFG: Config = { ...DEFAULTS, ...overrides };
 const ROOT = new URL(CFG.repo_root + "/", import.meta.url).pathname;
+
+// project name: from config, else the repo folder name
+if (!CFG.project) CFG.project = ROOT.replace(/\/$/, "").split("/").pop() || "unknown";
+
+// CA certificate: auto-discover any *.crt sitting in verify/
+if (!CFG.db_ca_cert_path) {
+  for await (const e of Deno.readDir(new URL(".", import.meta.url))) {
+    if (e.isFile && e.name.endsWith(".crt")) { CFG.db_ca_cert_path = "./" + e.name; break; }
+  }
+}
 
 // ─────────────────────────────────────────────────────────────
 // Result model
@@ -53,7 +108,26 @@ interface Check {
 }
 
 const results: Check[] = [];
-const add = (c: Check) => results.push(c);
+const suppressed: string[] = [];
+
+/**
+ * Records a check, filtering out findings the human has reviewed and justified.
+ * Suppressions are counted and reported — silence is never invisible.
+ */
+function add(c: Check) {
+  const rules = (CFG.suppressions ?? []).filter((s) => s.check === c.id);
+  if (rules.length > 0) {
+    const kept: string[] = [];
+    for (const f of c.findings) {
+      const rule = rules.find((s) => f.includes(s.file) && f.includes(s.match));
+      if (rule) suppressed.push(`${c.id} · ${rule.file} · ${rule.reason}`);
+      else kept.push(f);
+    }
+    c.findings = kept;
+    c.pass = kept.length === 0;
+  }
+  results.push(c);
+}
 
 // ─────────────────────────────────────────────────────────────
 // File loading
@@ -296,8 +370,15 @@ if (!dbUrl) {
           note: "Default is not a decision. CASCADE / SET NULL / RESTRICT must be chosen deliberately." });
 
     // 08 — sensitive tables with no CHECK constraints
+    let tablesToCheck = CFG.sensitive_tables;
+    if (tablesToCheck.length === 0) {
+      // Nothing declared ⇒ treat every public table as sensitive. Fail closed.
+      const all = await q(`
+        SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`);
+      tablesToCheck = all.map((r) => String(r.tablename));
+    }
     const noCheck: string[] = [];
-    for (const t of CFG.sensitive_tables) {
+    for (const t of tablesToCheck) {
       const rows = await q(`
         SELECT count(*)::int AS n FROM pg_constraint
         WHERE contype = 'c' AND conrelid = 'public.${t}'::regclass`);
@@ -351,8 +432,11 @@ if (!dbUrl) {
           note: "Without SET search_path = '', the function can be hijacked by a planted schema." });
 
     // 16 — table that must withstand service_role, but has no trigger guarding it
+    const guarded = CFG.service_role_guarded_tables.length > 0
+      ? CFG.service_role_guarded_tables
+      : ["audit_log"];   // the trail must hold against the service key, always
     const unguarded: string[] = [];
-    for (const t of CFG.service_role_guarded_tables) {
+    for (const t of guarded) {
       const rows = await q(`
         SELECT count(*)::int AS n FROM pg_trigger
         WHERE tgrelid = 'public.${t}'::regclass AND NOT tgisinternal`);
@@ -425,8 +509,11 @@ const inventory = [...frontend, ...server]
     const h = await Deno.readTextFile(new URL(CFG.repo_root + "/HANDOVER.md", import.meta.url));
     const findings: string[] = [];
 
-    // any filename followed (within ~50 chars) by a 2-5 digit number
-    for (const m of h.matchAll(/([\w.-]+\.(?:ts|js|html|py|sql|css))[^\n\d]{0,50}?(\d{2,5})/g)) {
+    // A filename followed by a number — but NOT "file:1234", which is a line REFERENCE,
+    // not a line COUNT. Conflating the two produced a false positive on rose-and-event
+    // (HANDOVER said "shared.js:2590" meaning line 2590; the check read it as 2590 lines).
+    // The colon form is excluded; a count must be separated by a word or symbol, not ':'.
+    for (const m of h.matchAll(/([\w.-]+\.(?:ts|js|html|py|sql|css))(?!:)[^\n\d]{0,50}?(\d{2,5})/g)) {
       const [, name, claimed] = m;
       const actual = byName.get(name);
       if (actual !== undefined && Number(claimed) !== actual) {
@@ -499,6 +586,12 @@ if (failed.length === 0) {
   }
 }
 
+if (suppressed.length > 0) {
+  md += `\n## Suppressed findings\n\n`;
+  md += `These were reviewed and judged safe. Each is keyed on line CONTENT — if the code changes, the check fires again.\n\n`;
+  for (const s of suppressed) md += `- ${s}\n`;
+}
+
 md += `\n## Source inventory\n\n| File | Lines |\n|---|---|\n`;
 for (const f of inventory) md += `| \`${f.path}\` | ${f.lines} |\n`;
 
@@ -507,6 +600,6 @@ md += `\n---\n\n*Every number above was produced by a machine. None of it may be
 await Deno.writeTextFile(new URL("./STATE.md", import.meta.url), md);
 
 console.log(md.split("## Checks")[0]);
-console.log(`STATE.md written · ${results.length} checks · ${failed.length} failing`);
+console.log(`STATE.md written · ${results.length} checks · ${failed.length} failing · ${suppressed.length} suppressed`);
 
 if (criticalFailed.length > 0) Deno.exit(1);
